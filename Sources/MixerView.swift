@@ -10,6 +10,11 @@ struct MixerView: View {
             header
             Divider().padding(.vertical, 8)
 
+            if mixer.permission != .authorized {
+                PermissionBanner(mixer: mixer)
+                    .padding(.bottom, 10)
+            }
+
             if mixer.entries.isEmpty {
                 VStack(spacing: 6) {
                     Image(systemName: "speaker.zzz")
@@ -33,11 +38,13 @@ struct MixerView: View {
                     }
                     .padding(.vertical, 2)
                 }
-                .frame(height: min(CGFloat(mixer.entries.count) * 46, 460))
+                .frame(height: min(CGFloat(mixer.entries.count) * 42, 440))
             }
 
             if let error = mixer.lastError {
                 Text(error)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
                     .font(.caption2)
                     .foregroundStyle(.red)
                     .padding(.top, 6)
@@ -87,6 +94,30 @@ struct MixerView: View {
                 .buttonStyle(.borderless)
                 .font(.caption)
         }
+    }
+}
+
+private struct PermissionBanner: View {
+    let mixer: Mixer
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Permission needed", systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.orange)
+            Text("Mute and volume only work after you allow Volume Mixer under System Audio Recording.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Allow…") { mixer.ensurePermission() }
+                Button("Open System Settings") { AudioPermission.openSystemSettings() }
+            }
+            .controlSize(.small)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.1)))
     }
 }
 

@@ -11,6 +11,8 @@ import Foundation
 /// * When the app goes idle, the IO proc is stopped, so nothing runs in the background.
 final class AppTap {
     let processObjects: [AudioObjectID]
+    /// Object ID + PID of each tapped process (see `ProcessGroup.signature`).
+    let signature: [UInt64]
     private let tapID: AudioObjectID
     private let tapUID: String
 
@@ -23,8 +25,9 @@ final class AppTap {
     /// [2]/[3] = peak input/output level of the last buffer (diagnostics).
     private let gainState: UnsafeMutablePointer<Float>
 
-    init(processObjects: [AudioObjectID], name: String) throws {
+    init(processObjects: [AudioObjectID], signature: [UInt64] = [], name: String) throws {
         self.processObjects = processObjects
+        self.signature = signature
         let description = CATapDescription(stereoMixdownOfProcesses: processObjects)
         description.name = "Volume Mixer – \(name)"
         description.uuid = UUID()
@@ -46,14 +49,21 @@ final class AppTap {
 
     var debugPeaks: (input: Float, output: Float) { (gainState[2], gainState[3]) }
 
-    /// Start routing the tapped audio (with gain) to `outputDeviceUID`.
-    func start(outputDeviceUID: String) throws {
+    /// Attach the tap to a private aggregate device on `outputDeviceUID` without running any IO.
+    /// Core Audio only applies the tap's mute once the tap is attached to a device, so this is
+    /// what actually silences the app. An attached-but-stopped device uses no CPU.
+    func attach(outputDeviceUID: String) throws {
         if aggregateID != 0, aggregateDeviceUID != outputDeviceUID {
             destroyAggregate()
         }
         if aggregateID == 0 {
             try createAggregate(outputDeviceUID: outputDeviceUID)
         }
+    }
+
+    /// Start routing the tapped audio (with gain) to `outputDeviceUID`.
+    func start(outputDeviceUID: String) throws {
+        try attach(outputDeviceUID: outputDeviceUID)
         guard !isRunning, let ioProcID else { return }
         gainState[1] = gainState[0]
         try check(AudioDeviceStart(aggregateID, ioProcID), "AudioDeviceStart")

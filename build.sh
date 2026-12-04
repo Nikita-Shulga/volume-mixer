@@ -27,6 +27,8 @@ swift make_icon.swift "$ICONSET"
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
 echo "Signing (ad-hoc)…"
-codesign --force --sign - "$APP"
+# A fixed designated requirement keeps the System Audio Recording permission across rebuilds
+# (a plain ad-hoc signature is tied to the exact binary, so every rebuild would need re-approval).
+codesign --force --sign - --requirements "=designated => identifier \"com.local.VolumeMixer\"" "$APP"
 
 echo "Built: $PWD/$APP"

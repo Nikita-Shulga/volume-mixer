@@ -6,7 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
     private var mixer: Mixer!
-    private var eventMonitor: Any?
+    private var hosting: NSHostingController<MixerView>!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         mixer = Mixer()
@@ -22,7 +22,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         popover.behavior = .transient
         popover.animates = true
-        popover.contentViewController = NSHostingController(rootView: MixerView(mixer: mixer))
+        hosting = NSHostingController(rootView: MixerView(mixer: mixer))
+        // Let the popover follow the SwiftUI content's size, so it stays anchored under the
+        // menu bar icon when rows or the permission banner appear.
+        hosting.sizingOptions = [.preferredContentSize]
+        popover.contentViewController = hosting
+
+        mixer.ensurePermission()
+        if CommandLine.arguments.contains("--open") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.togglePopover(nil) }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -33,6 +42,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if popover.isShown {
             popover.performClose(sender)
         } else if let button = statusItem.button {
+            mixer.ensurePermission()   // picks up a permission granted in System Settings
+            // Size the popover for its current content *before* showing it.
+            hosting.view.layoutSubtreeIfNeeded()
+            popover.contentSize = hosting.view.fittingSize
             NSApp.activate(ignoringOtherApps: true)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
@@ -79,6 +92,27 @@ if let i = CommandLine.arguments.firstIndex(of: "--selftest"), i + 1 < CommandLi
         log += "error: \(error)\n"
     }
     try? log.write(toFile: CommandLine.arguments[i + 1], atomically: true, encoding: .utf8)
+    exit(0)
+}
+
+// Diagnostic: `VolumeMixer --test-mute <app id> <seconds> <outfile>` mutes one app (in memory only,
+// saved settings are untouched) for a while and logs what it sees, then restores it.
+if let i = CommandLine.arguments.firstIndex(of: "--test-mute"), i + 3 < CommandLine.arguments.count {
+    let id = CommandLine.arguments[i + 1]
+    let seconds = Double(CommandLine.arguments[i + 2]) ?? 10
+    let mixer = Mixer(persist: false)
+    mixer.setMuted(true, for: id)
+    var log = "muted \(id) for \(seconds)s\n"
+    let end = Date().addingTimeInterval(seconds)
+    while Date() < end {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        if let e = mixer.entries.first(where: { $0.id == id }) {
+            log += String(format: "%.2f playing=%@ muted=%@ error=%@\n", end.timeIntervalSinceNow,
+                          e.isPlaying ? "yes" : "no", e.isMuted ? "yes" : "no", mixer.lastError ?? "-")
+        }
+    }
+    mixer.shutdown()
+    try? log.write(toFile: CommandLine.arguments[i + 3], atomically: true, encoding: .utf8)
     exit(0)
 }
 

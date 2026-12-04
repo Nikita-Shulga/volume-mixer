@@ -27,8 +27,24 @@ private struct ProcessGroup {
     let name: String
     let icon: NSImage?
     var objects: [AudioObjectID]
+    /// Object ID + PID of each member. Core Audio reuses object IDs when a process exits and
+    /// another starts, so the object ID alone can't tell a restarted app from the old one.
+    var signature: [UInt64]
     var isPlaying: Bool
 }
+
+@inline(__always)
+private func processSignature(_ object: AudioObjectID, _ pid: pid_t) -> UInt64 {
+    (UInt64(object) << 32) | UInt64(UInt32(bitPattern: pid))
+}
+
+/// Helper processes whose sound belongs to a host app the user recognises.
+/// iOS Simulator apps (including their WebKit processes) are "responsible" to SimulatorTrampoline,
+/// which is an internal service; their sound should be controlled from Device Hub / Simulator.
+private let hostAppAliases: [String: [String]] = [
+    "com.apple.CoreSimulator.SimulatorTrampoline": ["com.apple.dt.Devices", "com.apple.iphonesimulator"],
+    "com.apple.CoreSimulator.CoreSimulatorService": ["com.apple.dt.Devices", "com.apple.iphonesimulator"],
+]
 
 // Private libsystem function that maps helper processes (e.g. "Google Chrome Helper",
 // "com.apple.WebKit.GPU") to the app that is responsible for them.
@@ -43,6 +59,7 @@ final class Mixer: ObservableObject {
     @Published private(set) var entries: [AppEntry] = []
     @Published private(set) var outputDeviceName: String = ""
     @Published private(set) var lastError: String?
+    @Published private(set) var permission: AudioPermission.Status = AudioPermission.status
 
     private var settings: [String: AppSetting] = [:]
     private var groups: [String: ProcessGroup] = [:]
@@ -60,12 +77,15 @@ final class Mixer: ObservableObject {
 
     private var processListListener: PropertyListener?
     private var deviceListener: PropertyListener?
-    private var processListeners: [AudioObjectID: PropertyListener] = [:]
+    private var processListeners: [AudioObjectID: (pid: pid_t, listener: PropertyListener?)] = [:]
     private var refreshScheduled = false
     private let selfPID = ProcessInfo.processInfo.processIdentifier
     private let defaultsKey = "appSettings"
+    private let persist: Bool
 
-    init() {
+    /// - Parameter persist: false keeps setting changes in memory only (used by diagnostics).
+    init(persist: Bool = true) {
+        self.persist = persist
         loadSettings()
         knownAudioApps = Set(UserDefaults.standard.stringArray(forKey: knownAudioAppsKey) ?? [])
         processListListener = PropertyListener(objectID: .systemObject,
@@ -133,6 +153,31 @@ final class Mixer: ObservableObject {
         saveSettings()
     }
 
+    /// Ask for the System Audio Recording permission if needed, and re-create every tap once it is
+    /// granted (taps made without the permission never take effect).
+    func ensurePermission() {
+        let before = permission
+        permission = AudioPermission.status
+        if permission == .authorized {
+            if before != .authorized { reapplyAllTaps() }
+            return
+        }
+        AudioPermission.request { [weak self] granted in
+            guard let self else { return }
+            self.permission = AudioPermission.status == .authorized || granted ? .authorized : .denied
+            if self.permission == .authorized { self.reapplyAllTaps() }
+        }
+    }
+
+    private func reapplyAllTaps() {
+        for id in Array(taps.keys) { removeTap(id) }
+        for id in groups.keys { apply(id) }
+    }
+
+    func setMuted(_ muted: Bool, for id: String) {
+        if (settings[id]?.muted ?? false) != muted { toggleMute(for: id) }
+    }
+
     func resetAll() {
         settings.removeAll()
         saveSettings()
@@ -143,7 +188,8 @@ final class Mixer: ObservableObject {
     /// Restore every app's normal audio path (called on quit).
     func shutdown() {
         for id in Array(taps.keys) { removeTap(id) }
-        processListeners.values.forEach { $0.remove() }
+        Mixer.teardownQueue.sync {}   // wait so every app's sound is restored before we exit
+        processListeners.values.forEach { $0.listener?.remove() }
         processListeners.removeAll()
         processListListener?.remove()
         deviceListener?.remove()
@@ -166,33 +212,43 @@ final class Mixer: ObservableObject {
         let objects = AudioObjectID.systemObject.readObjectList(kAudioHardwarePropertyProcessObjectList)
         let current = Set(objects)
 
+        let pids = Dictionary(uniqueKeysWithValues: objects.map { ($0, $0.processPID ?? -1) })
+
         // Keep a listener on every process so we know when it starts / stops playing.
-        for (id, listener) in processListeners where !current.contains(id) {
-            listener.remove()
+        // An object ID that now belongs to a different PID is a new process: listen afresh.
+        for (id, entry) in processListeners where !current.contains(id) || pids[id] != entry.pid {
+            entry.listener?.remove()
             processListeners[id] = nil
         }
         for id in objects where processListeners[id] == nil {
-            processListeners[id] = PropertyListener(objectID: id,
-                                                    selector: kAudioProcessPropertyIsRunningOutput) { [weak self] in
+            // IsRunning is what Core Audio actually notifies (IsRunningOutput changes are not
+            // announced on recent macOS); we read IsRunningOutput when it fires.
+            let listener = PropertyListener(objectID: id, selector: kAudioProcessPropertyIsRunning) { [weak self] in
                 self?.scheduleRefresh()
             }
+            processListeners[id] = (pids[id] ?? -1, listener)
         }
 
         var newGroups: [String: ProcessGroup] = [:]
         for object in objects {
-            guard let pid = object.processPID, pid > 0, pid != selfPID else { continue }
+            guard let pid = pids[object], pid > 0, pid != selfPID else { continue }
             guard let identity = identify(pid: pid, audioBundleID: object.processBundleID) else { continue }
             let playing = object.processIsRunningOutput
             if var group = newGroups[identity.id] {
                 group.objects.append(object)
+                group.signature.append(processSignature(object, pid))
                 group.isPlaying = group.isPlaying || playing
                 newGroups[identity.id] = group
             } else {
                 newGroups[identity.id] = ProcessGroup(id: identity.id, name: identity.name, icon: identity.icon,
-                                                      objects: [object], isPlaying: playing)
+                                                      objects: [object], signature: [processSignature(object, pid)],
+                                                      isPlaying: playing)
             }
         }
-        for key in newGroups.keys { newGroups[key]?.objects.sort() }
+        for key in newGroups.keys {
+            newGroups[key]?.objects.sort()
+            newGroups[key]?.signature.sort()
+        }
         groups = newGroups
         for group in newGroups.values where group.isPlaying { seenPlaying.insert(group.id) }
         let newlyKnown = Set(newGroups.keys.filter { runningApps[$0] != nil }).subtracting(knownAudioApps)
@@ -228,6 +284,14 @@ final class Mixer: ObservableObject {
             let name = String(cString: buffer)
             result = name.isEmpty ? nil : ("proc:\(name)", name, nil)
         }
+        if let found = result, let hosts = hostAppAliases[found.id] {
+            if let host = hosts.lazy.compactMap({ NSRunningApplication.runningApplications(withBundleIdentifier: $0).first }).first,
+               let hostID = host.bundleIdentifier {
+                result = (hostID, Mixer.clean(host.localizedName ?? hostID), host.icon)
+            } else {
+                result = (found.id, "iOS Simulator", found.icon)
+            }
+        }
         // Drop cache entries for dead PIDs occasionally.
         if identityCache.count > 512 { identityCache.removeAll() }
         identityCache[pid] = result
@@ -253,25 +317,25 @@ final class Mixer: ObservableObject {
         if setting.isDefault { removeTap(id); return }
 
         do {
-            if let existing = taps[id], existing.processObjects != group.objects {
+            if let existing = taps[id], existing.signature != group.signature {
                 // Create the replacement first so the app is never briefly un-muted.
-                let replacement = try AppTap(processObjects: group.objects, name: group.name)
-                existing.invalidate()
+                let replacement = try AppTap(processObjects: group.objects, signature: group.signature, name: group.name)
                 taps[id] = replacement
+                Mixer.teardown(existing)
             } else if taps[id] == nil {
-                taps[id] = try AppTap(processObjects: group.objects, name: group.name)
+                taps[id] = try AppTap(processObjects: group.objects, signature: group.signature, name: group.name)
             }
             guard let tap = taps[id] else { return }
             tap.gain = setting.muted ? 0 : setting.volume
 
+            guard let device = AudioObjectID.defaultOutputDevice, let uid = device.deviceUID else { return }
+            // The tap must stay attached to a device for its mute to apply (even when muted).
+            try tap.attach(outputDeviceUID: uid)
             let shouldRun = !setting.muted && setting.volume > 0.001 && group.isPlaying
             if shouldRun {
-                guard let device = AudioObjectID.defaultOutputDevice, let uid = device.deviceUID else { return }
-                try tap.start(outputDeviceUID: uid)
-            } else if setting.muted || setting.volume <= 0.001 {
-                tap.destroyAggregate()   // fully muted: no audio thread, no aggregate device
+                try tap.start(outputDeviceUID: uid)   // lowered + playing: run the gain callback
             } else {
-                tap.stop()               // idle: keep device for fast restart, no CPU
+                tap.stop()   // muted or idle: device attached (so the mute holds), no audio thread
             }
             lastError = nil
         } catch {
@@ -281,8 +345,15 @@ final class Mixer: ObservableObject {
     }
 
     private func removeTap(_ id: String) {
-        taps[id]?.invalidate()
-        taps[id] = nil
+        guard let tap = taps.removeValue(forKey: id) else { return }
+        Mixer.teardown(tap)
+    }
+
+    /// Destroying a tap and its aggregate device can block for seconds inside Core Audio.
+    /// Do it off the main thread so new processes are still picked up (and muted) meanwhile.
+    private static let teardownQueue = DispatchQueue(label: "VolumeMixer.teardown", qos: .utility)
+    private static func teardown(_ tap: AppTap) {
+        teardownQueue.async { tap.invalidate() }
     }
 
     private func outputDeviceChanged() {
@@ -333,6 +404,7 @@ final class Mixer: ObservableObject {
     }
 
     private func saveSettings() {
+        guard persist else { return }
         let toSave = settings.filter { !$0.value.isDefault }
         if let data = try? JSONEncoder().encode(toSave) {
             UserDefaults.standard.set(data, forKey: defaultsKey)
