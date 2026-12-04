@@ -12,7 +12,7 @@ Settings are remembered per app, so a muted app stays muted after it restarts.
 
 ## Download
 
-[Download the latest version](https://github.com/Nikita-Shulga/volume-mixer/releases/latest) (`VolumeMixer-1.0-mac-universal.zip`). One app for both Apple Silicon and Intel Macs, macOS 14.2 or later.
+[Download the latest version](https://github.com/Nikita-Shulga/volume-mixer/releases/latest) (`VolumeMixer-1.1-mac-universal.zip`). One app for both Apple Silicon and Intel Macs, macOS 14.2 or later.
 
 Unzip it and drag **Volume Mixer** to Applications. The app isn't signed by Apple yet, so the first time you open it macOS blocks it: go to *System Settings → Privacy & Security* and click *Open Anyway*. If macOS says the app is damaged, run `xattr -cr "/Applications/Volume Mixer.app"` once.
 
